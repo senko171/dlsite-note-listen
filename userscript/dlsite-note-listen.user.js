@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DLsite 备注 & 试听
 // @namespace    https://github.com/senko171/dlsite-note-listen
-// @version      0.0.1
+// @version      0.0.2
 // @description  在优惠券板块上方加「备注 / 试听」双键；同作品不同语言版本共享数据；文件导出 / 导入备份恢复。
 // @author       泫恰松鼠鱼
 // @license      MIT
@@ -20,6 +20,9 @@
 // @updateURL https://github.com/senko171/dlsite-note-listen/releases/latest/download/dlsite-note-listen.user.js
 // @downloadURL https://github.com/senko171/dlsite-note-listen/releases/latest/download/dlsite-note-listen.user.js
 // ==/UserScript==
+
+// 更新日志：
+// 0.0.2 - 本地存储写入失败时，按真实错误类型显示提示（空间已满 / 浏览器禁止存储 / 其它），不再一律误报「存储空间不足」。
 
 /*
  * DLsite 备注 & 试听 · 独立版
@@ -46,7 +49,7 @@
   // ---------------------------------------------------------------- 更新自检
   // 移植自 dlsite-best-deal 的同名机制：定时问 GitHub 最新版本，有新版弹提示。
   // 注意：改版本时 @version 和这里的 APP_VERSION 要一起改。
-  const APP_VERSION = "0.0.1";
+  const APP_VERSION = "0.0.2";
   const UPDATE_REPO = "senko171/dlsite-note-listen";
   const UPDATE_BANNER_CLASSNAME = "dlwb-update-banner";
   const UPDATE_CHECK_STORAGE_KEY = "dlwb-update-check-at";
@@ -353,7 +356,16 @@
       localStorage.setItem(STORE_KEY, JSON.stringify(state));
     } catch (error) {
       console.warn("[DLsite 双键] 本地存储写入失败：", error);
-      toast("保存失败：浏览器存储空间不足，请先导出备份", true);
+      const name = String((error && error.name) || "");
+      let message;
+      if (name === "QuotaExceededError" || name === "NS_ERROR_DOM_QUOTA_REACHED") {
+        message = "保存失败：存储空间已满，请先导出备份再清理网站数据";
+      } else if (name === "SecurityError") {
+        message = "保存失败：浏览器禁止本站存储（检查无痕模式 / 网站数据设置）";
+      } else {
+        message = "保存失败：写入出错（" + (name || "未知错误") + "）";
+      }
+      toast(message, true);
     }
   }
 
