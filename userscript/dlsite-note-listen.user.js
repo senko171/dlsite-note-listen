@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DLsite 备注 & 试听
 // @namespace    https://github.com/senko171/dlsite-note-listen
-// @version      0.0.2
+// @version      0.1.2
 // @description  在优惠券板块上方加「备注 / 试听」双键；同作品不同语言版本共享数据；文件导出 / 导入备份恢复。
 // @author       泫恰松鼠鱼
 // @license      MIT
@@ -23,6 +23,10 @@
 
 // 更新日志：
 // 0.0.2 - 本地存储写入失败时，按真实错误类型显示提示（空间已满 / 浏览器禁止存储 / 其它），不再一律误报「存储空间不足」。
+// 0.1.2 - 修复多语言版本备注/试听不连通：不再写入自锁死的自映射、自动清理历史自映射、
+//         缩短失败重试冷却，并补充手机端语言版本识别来源。
+//         家族合并改为并查集式（任意语言版本都能归并到同一家族）；递归补全所有语言编号；
+//         修正同源接口请求的 Referer 策略；升级时清空旧负缓存。
 
 /*
  * DLsite 备注 & 试听 · 独立版
@@ -44,12 +48,12 @@
   const INFO_API = "/maniax/product/info/ajax";
   const BATCH_SIZE = 10;
   const FETCH_TIMEOUT_MS = 9000;
-  const FAMILY_RETRY_MS = 7 * 24 * 60 * 60 * 1000;
+  const FAMILY_RETRY_MS = 6 * 60 * 60 * 1000;
 
   // ---------------------------------------------------------------- 更新自检
   // 移植自 dlsite-best-deal 的同名机制：定时问 GitHub 最新版本，有新版弹提示。
   // 注意：改版本时 @version 和这里的 APP_VERSION 要一起改。
-  const APP_VERSION = "0.0.2";
+  const APP_VERSION = "0.1.2";
   const UPDATE_REPO = "senko171/dlsite-note-listen";
   const UPDATE_BANNER_CLASSNAME = "dlwb-update-banner";
   const UPDATE_CHECK_STORAGE_KEY = "dlwb-update-check-at";
@@ -329,7 +333,7 @@
   // ---------------------------------------------------------------- 数据层
 
   function emptyState() {
-    return { v: 1, items: {}, families: {}, familyFails: {}, updatedAt: 0 };
+    return { v: 1, items: {}, families: {}, familyFails: {}, updatedAt: 0, failsReset: false };
   }
 
   let state = emptyState();
@@ -344,10 +348,31 @@
         families: parsed.families && typeof parsed.families === "object" ? parsed.families : {},
         familyFails: parsed.familyFails && typeof parsed.familyFails === "object" ? parsed.familyFails : {},
         updatedAt: Number(parsed.updatedAt) || 0,
+        failsReset: parsed.failsReset === true,
       };
     } catch (_) {
       return emptyState();
     }
+  }
+
+  // 0.0.2 及以前会把「没识别出家族」写成 families[id] = id，
+  // 导致该编号被 ensureFamilies 永久跳过。这里清理历史自映射；
+  // items 里的备注/试听数据不动，之后重新识别到家族时会自动收敛。
+  function pruneSelfFamilies() {
+    let changed = false;
+    for (const [key, value] of Object.entries(state.families)) {
+      if (normId(key) === normId(value)) {
+        delete state.families[key];
+        changed = true;
+      }
+    }
+    // 0.0.4 升级：旧版 7 天负缓存会继续挡住家族重试，一次性清空。
+    if (!state.failsReset) {
+      state.familyFails = {};
+      state.failsReset = true;
+      changed = true;
+    }
+    if (changed) saveState();
   }
 
   function saveState() {
@@ -440,33 +465,46 @@
     if (changed) saveState();
   }
 
-  // 登记一组同作品的多语言编号。登记前后都做一次数据收敛，
-  // 这样「先写备注、后识别出语言家族」也不会丢数据。
+  // 并查集式家族合并：把 ids 涉及的「所有现有家族」并到同一个根。
+  // 这样「先连中+繁、后连日+中」最终仍是同一家族，全部语言共享备注/试听。
   function registerFamily(ids, familyId) {
-    let canonical = normId(familyId);
-    if (!validId(canonical)) return false;
-    const resolved = familyKey(canonical);
-    if (validId(resolved)) canonical = resolved;
-    const group = unique([...ids, canonical].map(normId)).filter(validId);
+    const group = unique([...ids, familyId].map(normId)).filter(validId);
     if (group.length < 2) return false;
 
-    const before = new Map();
-    for (const id of group) before.set(id, familyKey(id));
+    const roots = new Set(group.map((id) => familyKey(id)));
+    const members = new Set(group);
+    // 把所有指向这些根的成员一并拉进来，避免留下指向旧根的分裂编号。
+    for (const [key, value] of Object.entries(state.families)) {
+      const k = normId(key), v = normId(value);
+      if (!validId(k) || !validId(v)) continue;
+      if (roots.has(k) || roots.has(v) || group.includes(k)) {
+        members.add(k);
+        members.add(v);
+        roots.add(familyKey(k));
+        roots.add(familyKey(v));
+      }
+    }
 
-    for (const id of group) {
+    let canonical = validId(familyId) ? familyKey(normId(familyId)) : "";
+    if (!validId(canonical) || !roots.has(canonical)) canonical = [...roots].sort()[0];
+    if (!validId(canonical)) canonical = [...group].sort()[0];
+
+    // 合并所有旧根与成员上的记录（按 updatedAt 较新者胜出）。
+    for (const id of [...roots, ...members]) {
+      if (!validId(id) || id === canonical) continue;
+      const merged = mergeRecord(state.items[canonical], state.items[id]);
+      if (merged) state.items[canonical] = merged;
+      delete state.items[id];
+    }
+    // 扁平化：所有成员统一指向 canonical，杜绝链式断档。
+    for (const id of members) {
+      if (id === canonical) continue;
       state.families[id] = canonical;
       delete state.familyFails[id];
     }
-    state.families[canonical] = canonical;
+    delete state.families[canonical];
+    delete state.familyFails[canonical];
 
-    for (const id of group) {
-      const oldKey = before.get(id);
-      const newKey = familyKey(id);
-      if (oldKey === newKey || !state.items[oldKey]) continue;
-      const merged = mergeRecord(state.items[newKey], state.items[oldKey]);
-      if (merged) state.items[newKey] = merged;
-      delete state.items[oldKey];
-    }
     normalizeAllItems();
     saveState();
     refreshAll();
@@ -475,14 +513,72 @@
 
   // ---------------------------------------------------------------- 语言家族识别
 
+  function decodeHtmlEntities(text) {
+    return String(text || "")
+      .replace(/&quot;|&#34;/gi, '"')
+      .replace(/&apos;|&#39;/gi, "'")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&amp;/gi, "&");
+  }
+
   function parseTranslationInfo(raw) {
     if (!raw) return null;
     if (typeof raw === "object") return raw;
+    let text = decodeHtmlEntities(raw).trim();
+    for (let i = 0; i < 2 && text.startsWith('"'); i += 1) {
+      try {
+        const inner = JSON.parse(text);
+        if (typeof inner !== "string") break;
+        text = inner.trim();
+      } catch (_) { break; }
+    }
     try {
-      return JSON.parse(String(raw).replace(/&quot;/g, '"'));
+      return JSON.parse(text);
     } catch (_) {
       return null;
     }
+  }
+
+  // child_worknos 可能是数组、JSON 字符串或逗号/空格分隔的字符串。
+  function parseChildWorknos(raw) {
+    if (Array.isArray(raw)) return raw;
+    if (raw && typeof raw === "object") return Object.keys(raw);
+    if (typeof raw !== "string") return [];
+    const text = decodeHtmlEntities(raw).trim();
+    if (!text) return [];
+    if (text.startsWith("[") || text.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(text);
+        return Array.isArray(parsed) ? parsed : Object.keys(parsed);
+      } catch (_) { /* 退回文本匹配 */ }
+    }
+    return text.match(/[RBV]J\d{6,}/gi) || [];
+  }
+
+  // 从 translation_info 里尽量抠出所有同族编号，避免只认单一字段名。
+  function collectRelatedIds(info) {
+    const out = [];
+    const add = (value) => {
+      if (typeof value === "string") {
+        const found = value.match(/[RBV]J\d{6,}/gi);
+        if (found) out.push(...found);
+      } else if (Array.isArray(value)) {
+        for (const item of value) add(item);
+      } else if (value && typeof value === "object") {
+        for (const [key, item] of Object.entries(value)) {
+          add(key);
+          if (typeof item === "object") add(item);
+          else if (typeof item === "string" && /^[RBV]J\d{6,}$/i.test(item.trim())) add(item);
+        }
+      }
+    };
+    add(info?.original_workno);
+    add(info?.parent_workno);
+    add(info?.child_worknos);
+    add(info?.translations);
+    add(info?.editions);
+    return out;
   }
 
   // 翻译版 → original_workno（原作编号）；原作 → 自身；其余 → parent_workno。
@@ -528,7 +624,7 @@
         }, FETCH_TIMEOUT_MS);
         fetch(url, {
           credentials: "omit",
-          referrerPolicy: "no-referrer",
+          referrerPolicy: "same-origin",
           headers: { Accept: "application/json" },
           ...(controller ? { signal: controller.signal } : {}),
         }).then(async (response) => {
@@ -557,16 +653,30 @@
   let familyFetchRunning = false;
 
   async function ensureFamilies(ids) {
-    const pending = unique(ids.map(normId)).filter((id) => {
-      if (!validId(id) || state.families[id]) return false;
+    const queue = unique(ids.map(normId)).filter((id) => {
+      if (!validId(id)) return false;
+      // 只有「确实连到另一个编号」才算已建立家族；自映射（id → id）不算，允许重试。
+      const mapped = normId(state.families[id]);
+      if (mapped && mapped !== id) return false;
       const failedAt = Number(state.familyFails[id]) || 0;
       return !failedAt || now() - failedAt > FAMILY_RETRY_MS;
     });
-    if (!pending.length || familyFetchRunning) return;
+    if (!queue.length || familyFetchRunning) return;
     familyFetchRunning = true;
+    const queried = new Set();
+    const MAX_QUERIES = 80;
     try {
-      for (let start = 0; start < pending.length; start += BATCH_SIZE) {
-        const batch = pending.slice(start, start + BATCH_SIZE);
+      while (queue.length && queried.size < MAX_QUERIES) {
+        const batch = [];
+        while (batch.length < BATCH_SIZE && queue.length) {
+          const id = queue.shift();
+          if (!id || queried.has(id)) continue;
+          const mapped = normId(state.families[id]);
+          if (mapped && mapped !== id) continue;
+          queried.add(id);
+          batch.push(id);
+        }
+        if (!batch.length) continue;
         let parsed = null;
         try {
           const url = new URL(INFO_API, location.origin);
@@ -585,14 +695,22 @@
           }
           const info = parseTranslationInfo(record.translation_info) || {};
           const familyId = familyFromInfo(id, info);
-          const children = Array.isArray(info.child_worknos)
-            ? info.child_worknos
-            : String(info.child_worknos || "").split(/[,\s]+/);
-          const group = unique([id, familyId, ...children].map(normId)).filter(validId);
-          if (group.length > 1) registerFamily(group, familyId);
-          else {
-            state.families[id] = familyId;
-            delete state.familyFails[id];
+          const children = parseChildWorknos(info.child_worknos);
+          const related = collectRelatedIds(info);
+          const group = unique([id, familyId, ...children, ...related].map(normId)).filter(validId);
+          if (group.length > 1) {
+            registerFamily(group, familyId);
+            // 递归补全：新发现的语言版本也继续查，直到家族收敛或到达上限。
+            for (const next of group) {
+              if (queried.has(next) || queue.includes(next)) continue;
+              const mapped = normId(state.families[next]);
+              if (mapped && mapped !== next) continue;
+              const failedAt = Number(state.familyFails[next]) || 0;
+              if (!failedAt || now() - failedAt > FAMILY_RETRY_MS) queue.push(next);
+            }
+          } else {
+            // 绝不写 families[id] = id：自映射会让 ensureFamilies 永久跳过该编号。
+            state.familyFails[id] = now();
           }
         }
         normalizeAllItems();
@@ -604,25 +722,68 @@
     }
   }
 
-  // 详情页 DOM 里的语言版本选择器，零请求、可离线建立映射。
+  // 详情页 DOM 里的语言版本信息，零请求、可离线建立映射。
+  // 兼容 PC 的 Vue 组件、hreflang 声明，以及手机端带语言标记的版本切换链接。
   function readEditionsFromDocument() {
+    const entries = [];
+    const push = (id, lang) => {
+      const key = normId(id);
+      if (validId(key) && !entries.some((item) => item.id === key)) {
+        entries.push({ id: key, lang: String(lang || "").toUpperCase() });
+      }
+    };
+
+    // 1) PC 详情页的 Vue 语言版本选择器。
     const selector = document.querySelector(
       '[data-vue-component="language-edition-selector"][data-language-editions]',
     );
     let editions = [];
     try {
-      editions = JSON.parse(
-        (selector?.getAttribute("data-language-editions") || "[]")
-          .replace(/&quot;/g, '"'),
-      );
+      editions = JSON.parse(decodeHtmlEntities(selector?.getAttribute("data-language-editions") || "[]"));
     } catch (_) { /* noop */ }
-    if (!Array.isArray(editions)) return;
-    const entries = editions.map((item) => ({
-      id: normId(item?.workno || item?.product_id || item?.parentId),
-      lang: String(item?.lang || "").toUpperCase(),
-    })).filter((item) => validId(item.id));
+    if (Array.isArray(editions)) {
+      for (const item of editions) {
+        push(item?.workno || item?.product_id || item?.parentId, item?.lang);
+      }
+    }
+
+    // 2) 标准 hreflang 语言版本声明（PC / 手机端都可能提供）。
+    for (const node of document.querySelectorAll(
+      'link[rel="alternate"][hreflang][href*="product_id/"], a[hreflang][href*="product_id/"]',
+    )) {
+      push(matchesIdFrom(node.getAttribute("href")), node.getAttribute("hreflang"));
+    }
+
+    // 3) 手机端兜底：同一容器内 ≥2 个链接自身带明确语言标记，视为语言版本切换器。
+    if (isProductPage()) {
+      const langMark = /(日本語|简体中文|繁體中文|繁体中文|中文|English|한국어|日文|英文|韩文|JPN|CHS|CHT|ZHS|ZHT|ZH-CN|ZH-TW|\bJA\b|\bEN\b|\bKO\b)/i;
+      const buckets = new Map();
+      for (const link of document.querySelectorAll('a[href*="product_id/"]')) {
+        if (link.closest("#work_buy, .c-purchaseBox, footer, header, nav")) continue;
+        if (inRankingSection(link) || inCommentSection(link)) continue;
+        const id = matchesIdFrom(link.getAttribute("href"));
+        const container = link.parentElement;
+        if (!validId(id) || !container) continue;
+        const ownText = (link.textContent || "") + " " +
+          (link.getAttribute("title") || "") + " " +
+          (link.getAttribute("aria-label") || "");
+        if (!buckets.has(container)) buckets.set(container, []);
+        buckets.get(container).push({ id, ownText, ownMark: langMark.test(ownText) });
+      }
+      for (const items of buckets.values()) {
+        if (items.length < 2 || items.length > 10) continue;
+        const marked = items.filter((item) => item.ownMark);
+        if (marked.length < 2) continue;
+        for (const item of marked) {
+          push(item.id, item.ownText.match(langMark)?.[0] || "");
+        }
+      }
+    }
+
+    // 当前详情页编号一定要纳入：语言切换器通常只列「其它语言」，不含当前语言本身。
+    if (isProductPage()) push(idFromUrl(), "");
     if (entries.length < 2) return;
-    const japanese = entries.find((item) => /JPN|JA\b/.test(item.lang));
+    const japanese = entries.find((item) => /JPN|JA\b|日本語|日文/i.test(item.lang));
     const familyId = japanese?.id || [...entries.map((item) => item.id)].sort()[0];
     registerFamily(entries.map((item) => item.id), familyId);
   }
@@ -1630,6 +1791,8 @@ button.dlwb-frame:focus-visible { outline: 2px solid #4f7f9d; outline-offset: 1p
     for (const [id, family] of Object.entries(payload.families || {})) {
       if (validId(id) && validId(family)) state.families[normId(id)] = normId(family);
     }
+    // 旧备份可能带自映射，导入后一并清理，避免重新锁死编号。
+    pruneSelfFamilies();
     normalizeAllItems();
     saveState();
     refreshAll();
@@ -1727,6 +1890,7 @@ button.dlwb-frame:focus-visible { outline: 2px solid #4f7f9d; outline-offset: 1p
 
   function boot() {
     state = loadState();
+    pruneSelfFamilies();
     injectStyle();
     readEditionsFromDocument();
     scan();
@@ -1770,6 +1934,7 @@ button.dlwb-frame:focus-visible { outline: 2px solid #4f7f9d; outline-offset: 1p
     window.addEventListener("storage", (event) => {
       if (event.key !== STORE_KEY) return;
       state = loadState();
+      pruneSelfFamilies();
       refreshAll();
     });
 
